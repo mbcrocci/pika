@@ -129,29 +129,25 @@ func (c *amqpChannel) Consume(consumer Consumer, opts ConsumerOptions) {
 			}
 
 			err := consumer(ctx, data)
-			if err != nil {
-				if opts.HasRetry() {
-					c.logger.Info("retrying message", err)
-
-					c.pool.Go(func(ctx context.Context) error {
-						data := data
-
-						err := backoff.Retry(
-							func() error { return consumer(ctx, data) },
-							backoff.NewExponentialBackOff(),
-						)
-						if err != nil {
-							c.logger.Error("unable to handle after retries", err)
-						}
-						return err
-					})
-				} else {
-					c.logger.Error("unable to handle message", err)
-					return err
-				}
+			if err == nil {
+				return nil
+			}
+			if !opts.HasRetry() {
+				c.logger.Error("unable to handle message", err)
+				return err
 			}
 
-			return nil
+			// Submitting another task to the same bounded pool can deadlock
+			// when all workers are waiting to schedule retries.
+			c.logger.Info("retrying message", err)
+			err = backoff.Retry(
+				func() error { return consumer(ctx, data) },
+				backoff.NewExponentialBackOff(),
+			)
+			if err != nil {
+				c.logger.Error("unable to handle after retries", err)
+			}
+			return err
 		})
 	}
 }

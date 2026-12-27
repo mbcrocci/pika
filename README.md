@@ -19,99 +19,102 @@ Features:
 
 If you need more features consider a mixed used of the library or simply an alternative.
 
-## Connecting to RabbitMQ
+## PubSub
 
-To connect to RabbitMQ create a new `RabbitConnector`
+Try this example without a RabbitMQ server. Save it as `main.go` in a Go module,
+run `go get github.com/mbcrocci/pika/v2`, then run `go run .`. It prints `Hello, Ada!`.
 
 ```go
-// Create a connector with a background context and a logger
-conn := pika.NewRabbitConnector().
-  WithContext(context.Background()).
-  WithLogger(logger)
+package main
 
-// Connect and handle error if any
-if err := conn.Connect(cfg.Rabbit.URL); err != nil {
-  return err
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/mbcrocci/pika/v2"
+)
+
+type MsgEvent struct {
+	Name string `json:"name"`
+}
+
+func greet(ctx context.Context, msg pika.Message) error {
+	var event MsgEvent
+	if err := msg.Bind(&event); err != nil {
+		return err
+	}
+	fmt.Printf("Hello, %s!\n", event.Name)
+	return nil
+}
+
+func main() {
+	conn := pika.NewPubSub()
+	if err := conn.Connect(""); err != nil {
+		log.Fatal(err)
+	}
+	defer conn.Disconnect()
+
+	opts := pika.NewConsumerOptions("events", "greeting", "greetings")
+	if err := conn.Consume(greet, opts); err != nil {
+		log.Print(err)
+		return
+	}
+
+	dest := pika.PublishOptions{Exchange: "events", Topic: "greeting"}
+	if err := conn.Publish(MsgEvent{Name: "Ada"}, dest); err != nil {
+		log.Print(err)
+	}
 }
 ```
 
-This connection will be reused for all consumers and publishers.
+The in-memory connector matches the exchange and topic exactly. It calls the
+registered consumers synchronously and does not retry consumer errors.
 
-If you have a more complex use-case you can still reuse the connection asking it for a new channel and setting up bindings yourself.
+## Connecting to RabbitMQ
+
+For a long-running service, use the same `greet` function with a RabbitMQ
+connector. Pass the broker URL to `serve` and cancel its context to stop.
+Keep the connection open while consumers and publishers are using it.
+
 ```go
-channel, err := conn.Channel()
+func serve(ctx context.Context, url string) error {
+	conn := pika.NewRabbitConnector().WithContext(ctx)
+	if err := conn.Connect(url); err != nil {
+		return err
+	}
+	defer conn.Disconnect()
+
+	opts := pika.NewConsumerOptions("events", "greeting", "greetings").
+		SetDurable().
+		WithRetry()
+	if err := conn.Consume(greet, opts); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
 ```
 
 ## Consuming messages
 
-To receive messages from RabbitMQ create a `Consumer` of the underlying event type.
-
-```go
-type MsgEvent struct {
-  Name string `json:"name"`
-  Age  int    `json:"age"`
-}
-
-
-func Consumer(ctx context.Context, msg pika.Message) error {
-  var event MsgEvent
-  if err := msg.Bind(&event); err != nil {
-    return err
-  }
-
-  // Do something with the event
-}
-
-// You can also use a method if you prefer
-
-type MsgConsumer struct{}
-
-func (c MsgConsumer) HandleMessage(ctx context.Context, msg pika.Message) error {
-  var event MsgEvent
-  if err := msg.Bind(&event); err != nil {
-    return err
-  }
-
-  // Do something with the event
-}
-```
-
-Then start the consumer in you main file.
-```go
-
-conn.Consume(Consumer, pika.ConsumerOptions{...})
-
-c := Consumer{}
-conn.Consume(c.HandleMessage, pika.ConsumerOptions{...})
-```
+`Consume` accepts a function or method with the signature
+`func(context.Context, pika.Message) error`. Use `msg.Bind(&event)` to decode
+the body with the configured protocol (JSON by default).
 
 ### Consumer Options
 
-The connector knows how to setup the connection based on the passed `ConsumerOptions` returned by the `Consumer`.
-At a minimum it needs an `exchange`, `topic` and `queue`.
+`NewConsumerOptions(exchange, topic, queue)` takes the exchange name, routing
+key and queue name, in that order. Chain options on its return value:
 
-```go
-opts := pika.NewConsumerOptions("exchange", "topic", "queue").
-  SetDurable(). // The queue will persist and message will still be able to be queued up in RabbitMQ 
-  WithRetry(5, time.Second) // Setup a retry mechanism for messages. It will retry up to 5 time with exponential backoff. It will be done in memory instead of using a dead-letter exchange.
-```
+- `SetDurable()` declares a durable queue and disables automatic deletion.
+- `SetPrefetch(n)` limits the number of unacknowledged deliveries (0 means unlimited).
+- `WithRetry()` retries handler errors in memory with exponential backoff.
+  It takes no arguments. The broker delivery is acknowledged before the handler
+  runs, so pending retries do not survive a process restart.
 
 ## Publishing
 
-To publish messages all you need to do is call the `Publish` method on the `RabbitConnector`.
-```go
-conn.Publish(MsgEvent{}, pika.PublishOptions{"exchange", "topic"})
-```
-
-Internally the connector will create a channel if it doesn't exist yet and bind the exchange and topic to the channel.
-
-## PubSub
-If for testing or other use-cases you don't want to connect to a rabbitMq cluster,
-You can a PubSub which will handle all communication in memory.
-
-```go
-pubsub := pika.NewPubSub()
-
-pubsub.Consume(YourConsumer, ConsumerOptions{"exchange", "topic"})
-pubsub.Publish(MsgEvent{}, PublisherOptions{"exchange", "topic"})
-```
+Use `conn.Publish(message, pika.PublishOptions{Exchange: "events", Topic: "greeting"})`
+as in the PubSub example. The RabbitMQ connector reuses a publishing channel
+for subsequent calls with the same options.
